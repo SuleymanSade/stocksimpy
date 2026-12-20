@@ -19,6 +19,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+a-shares = [
+    "baostock",
+]
 dev = [
     "black",
     "isort",

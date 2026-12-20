@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from os import PathLike
 from typing import Any, Callable, Dict, Literal, Optional, Tuple, Union
 
 import numpy as np
@@ -389,6 +390,430 @@ class StockData:
                 try using: `pip install yfinance`
                 """
             )
+
+    @staticmethod
+    def _normalize_a_share_ticker(ticker: str) -> tuple[str, str]:
+        """
+        Normalize an A-share ticker into a baostock code and a display symbol.
+
+        Parameters
+        ----------
+        ticker : str
+            Ticker in one of the forms ``'002384'``, ``'002384.SZ'``,
+            ``'sz.002384'`` or ``'600519.SS'``.
+
+        Returns
+        -------
+        tuple[str, str]
+            ``(baostock_code, symbol)`` such as ``('sz.002384', '002384.SZ')``.
+
+        Raises
+        ------
+        ValueError
+            If the ticker is empty, malformed or uses an unsupported suffix.
+        """
+        raw = str(ticker).strip()
+        if not raw:
+            raise ValueError("Ticker cannot be empty.")
+
+        lowered = raw.lower()
+        if lowered.startswith(("sh.", "sz.", "bj.")):
+            market, code = lowered.split(".", 1)
+        elif "." in raw:
+            code, suffix = raw.upper().rsplit(".", 1)
+            suffix_map = {"SH": "sh", "SS": "sh", "SZ": "sz", "BJ": "bj"}
+            if suffix not in suffix_map:
+                raise ValueError(
+                    f"Unsupported exchange suffix in ticker '{ticker}'. "
+                    "Use '.SH', '.SS', '.SZ' or '.BJ'."
+                )
+            market = suffix_map[suffix]
+        else:
+            code = raw
+            prefix_map = {
+                "6": "sh",
+                "5": "sh",
+                "9": "sh",
+                "0": "sz",
+                "1": "sz",
+                "2": "sz",
+                "3": "sz",
+                "4": "bj",
+                "8": "bj",
+            }
+            if len(code) != 6 or not code.isdigit():
+                raise ValueError(
+                    f"Ticker '{ticker}' must be a 6-digit A-share code, "
+                    "e.g. '600519', '600519.SH' or '002384.SZ'."
+                )
+            market = prefix_map.get(code[0])
+            if market is None:
+                raise ValueError(f"Cannot infer exchange for ticker '{ticker}'.")
+
+        code = code.strip()
+        if len(code) != 6 or not code.isdigit():
+            raise ValueError(
+                f"Invalid A-share code in ticker '{ticker}': expected 6 digits."
+            )
+
+        return f"{market}.{code}", f"{code}.{market.upper()}"
+
+    @staticmethod
+    def _baostock_rows_to_frame(rows: list[list[str]], label: str) -> pd.DataFrame:
+        """
+        Convert raw baostock OHLCV rows into a clean, datetime-indexed frame.
+
+        Empty strings, non-numeric values and rows with missing fields are
+        dropped so downstream validation never sees NaN prices.
+        """
+        if not rows:
+            raise ValueError(f"baostock returned no data for {label}.")
+
+        columns = ["Date", "Open", "High", "Low", "Close", "Volume"]
+        df = pd.DataFrame(rows, columns=columns).replace({"": np.nan})
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+        for col in columns[1:]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df = df.dropna(subset=columns)
+        if df.empty:
+            raise ValueError(f"baostock returned no valid OHLCV rows for {label}.")
+
+        df = df.drop_duplicates(subset="Date", keep="last")
+        return df.set_index("Date").sort_index()
+
+    @classmethod
+    def from_baostock(
+        cls,
+        tickers: str | list[str],
+        start_date: Optional[Any] = None,
+        end_date: Optional[Any] = None,
+        days_before: Optional[int] = None,
+        frequency: Literal["d", "w", "m"] = "d",
+        adjust: Literal["qfq", "hfq", "none"] = "qfq",
+        cache_dir: Optional[str | PathLike[str]] = None,
+    ) -> "StockData":
+        """
+        Load A-share OHLCV data from baostock (Shanghai/Shenzhen/Beijing).
+
+        This is a free, token-less alternative to Yahoo Finance that is
+        generally more reliable for mainland China stocks and index/ETF codes.
+        Returned columns use the same two-level MultiIndex layout as
+        ``from_yfinance``: ``(field, symbol)`` where ``symbol`` is the
+        normalized code, e.g. ``('Close', '600519.SH')``. Pass the same symbol
+        to ``Backtester(symbol, data, strategy)``.
+
+        Parameters
+        ----------
+        tickers : str or list of str
+            One or more A-share tickers. Accepted forms: ``'600519'``,
+            ``'600519.SH'``, ``'600519.SS'``, ``'sh.600519'``, ``'002384.SZ'``,
+            ``'sz.002384'``, ``'830799.BJ'``. Bare 6-digit codes infer the
+            exchange from the first digit.
+        start_date : str or date, optional
+            Inclusive start date (e.g. ``'2026-01-01'`` or ``date(2026, 1, 1)``).
+            Required unless ``days_before`` is given.
+        end_date : str or date, optional
+            Inclusive end date. Defaults to today when omitted.
+        days_before : int, optional
+            If provided, overrides ``start_date``/``end_date`` and loads the
+            last N calendar days up to today (same behavior as ``from_yfinance``).
+        frequency : {'d', 'w', 'm'}, default 'd'
+            Daily, weekly or monthly bars.
+        adjust : {'qfq', 'hfq', 'none'}, default 'qfq'
+            Price adjustment: forward-adjusted (前复权), backward-adjusted
+            (后复权) or unadjusted. Also accepts baostock numeric flags
+            ``'2'``, ``'1'`` and ``'3'`` respectively.
+        cache_dir : str or path-like, optional
+            If provided, each ticker is cached as
+            ``{symbol}_{frequency}_{adjust}.csv`` inside this directory.
+            Requests fully covered by a cached file are served from disk
+            without importing baostock or touching the network; otherwise new
+            rows are downloaded, merged into the cache and written back.
+            Default is ``None`` (no disk writes).
+
+        Returns
+        -------
+        StockData
+            Validated OHLCV data. Multi-ticker requests are aligned on dates
+            that are present for every requested ticker (inner join).
+
+        Raises
+        ------
+        ImportError
+            If baostock is not installed and the cache cannot satisfy the request.
+        ValueError
+            For invalid tickers, dates, frequencies, adjust values or when no
+            data is returned.
+        RuntimeError
+            If baostock login or query fails.
+
+        Notes
+        -----
+        - Requires the optional dependency ``baostock`` (``pip install baostock``);
+          it is imported lazily only when a download is actually needed.
+        - baostock does not require an API key, but its servers may throttle or
+          go down; caching helps avoid repeated downloads.
+        - Volume is reported in shares (baostock daily volume unit), which is
+          fine for stocksimpy since volume is only validated, not used by the
+          backtester.
+
+        Examples
+        --------
+        >>> data = StockData.from_baostock("002384", "2026-01-01", "2026-12-18")
+        >>> bt = Backtester("002384.SZ", data, strategy)  # doctest: +SKIP
+
+        >>> # Cache next to the script and reuse it offline
+        >>> from pathlib import Path
+        >>> data = StockData.from_baostock(
+        ...     ["600519", "002384"],
+        ...     days_before=365,
+        ...     cache_dir=Path(__file__).resolve().parent,
+        ... )  # doctest: +SKIP
+        """
+        import contextlib
+        import io
+        import json
+        from pathlib import Path
+
+        if isinstance(tickers, str):
+            ticker_list = [tickers]
+        else:
+            ticker_list = list(tickers)
+        if not ticker_list:
+            raise ValueError("tickers cannot be empty.")
+
+        frequency = str(frequency).lower()
+        if frequency not in ("d", "w", "m"):
+            raise ValueError("frequency must be one of 'd', 'w' or 'm'.")
+
+        adjust_map = {
+            "qfq": ("qfq", "2"),
+            "2": ("qfq", "2"),
+            "hfq": ("hfq", "1"),
+            "1": ("hfq", "1"),
+            "none": ("none", "3"),
+            "3": ("none", "3"),
+        }
+        adjust_key = str(adjust).strip().lower()
+        if adjust_key not in adjust_map:
+            raise ValueError("adjust must be one of 'qfq', 'hfq' or 'none'.")
+        adjust_label, adjust_flag = adjust_map[adjust_key]
+
+        today = date.today()
+        if days_before is not None:
+            start = today - timedelta(days=int(days_before))
+            end = today
+        else:
+            if start_date is None:
+                raise ValueError(
+                    "Either start_date (with optional end_date) or days_before must be provided."
+                )
+            start = pd.to_datetime(start_date).date()
+            end = today if end_date is None else pd.to_datetime(end_date).date()
+        if start > end:
+            raise ValueError("start_date must be earlier than or equal to end_date.")
+
+        normalized: list[tuple[str, str]] = []
+        seen_symbols: set[str] = set()
+        for ticker in ticker_list:
+            bs_code, symbol = cls._normalize_a_share_ticker(ticker)
+            if symbol in seen_symbols:
+                raise ValueError(f"Duplicate ticker: {ticker!r} ({symbol}).")
+            seen_symbols.add(symbol)
+            normalized.append((bs_code, symbol))
+
+        cache_root = Path(cache_dir) if cache_dir is not None else None
+        if cache_root is not None:
+            cache_root.mkdir(parents=True, exist_ok=True)
+
+        def cache_file(symbol: str) -> Path:
+            assert cache_root is not None
+            return cache_root / f"{symbol}_{frequency}_{adjust_label}.csv"
+
+        def meta_file(symbol: str) -> Path:
+            assert cache_root is not None
+            return cache_root / f"{symbol}_{frequency}_{adjust_label}.meta.json"
+
+        def read_meta(symbol: str) -> dict:
+            if cache_root is None:
+                return {}
+            path = meta_file(symbol)
+            if not path.exists():
+                return {}
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+            except (OSError, ValueError):
+                return {}
+            return meta if isinstance(meta, dict) else {}
+
+        def write_meta(symbol: str, req_start: date, req_end: date) -> None:
+            assert cache_root is not None
+            payload = {
+                "requested_start": req_start.isoformat(),
+                "requested_end": req_end.isoformat(),
+            }
+            with open(meta_file(symbol), "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+
+        def read_cache(symbol: str) -> Optional[pd.DataFrame]:
+            if cache_root is None:
+                return None
+            path = cache_file(symbol)
+            if not path.exists():
+                return None
+            try:
+                cached = pd.read_csv(path, parse_dates=["Date"])
+            except (ValueError, pd.errors.EmptyDataError, pd.errors.ParserError):
+                return None
+            required = ["Date", "Open", "High", "Low", "Close", "Volume"]
+            if cached.empty or any(col not in cached.columns for col in required):
+                return None
+            for col in required[1:]:
+                cached[col] = pd.to_numeric(cached[col], errors="coerce")
+            cached = cached.dropna(subset=required)
+            if cached.empty:
+                return None
+            return cached.set_index("Date").sort_index()
+
+        selected_frames: dict[str, pd.DataFrame] = {}
+        pending: dict[str, Optional[pd.DataFrame]] = {}
+
+        for bs_code, symbol in normalized:
+            cached = read_cache(symbol)
+            if cached is not None:
+                cached_start = cached.index.min().date()
+                cached_end = cached.index.max().date()
+
+                # A requested start may fall on a weekend/holiday or before the
+                # first available bar, so trust the originally requested start
+                # recorded in the sidecar metadata when present.
+                meta = read_meta(symbol)
+                requested_start = None
+                if isinstance(meta.get("requested_start"), str):
+                    try:
+                        requested_start = date.fromisoformat(meta["requested_start"])
+                    except ValueError:
+                        requested_start = None
+                if requested_start is not None:
+                    covered_start = requested_start <= start
+                else:
+                    covered_start = cached_start <= start
+
+                # Treat a cache ending today (or later) as up to date: the last
+                # bar may simply not exist yet (weekends/holidays).
+                covered = covered_start and (cached_end >= end or end >= today)
+                if covered:
+                    window = cached.loc[pd.Timestamp(start) : pd.Timestamp(end)]
+                    if not window.empty:
+                        selected_frames[symbol] = window
+                        continue
+            pending[symbol] = cached
+
+        if pending:
+            try:
+                import baostock as bs
+            except ImportError as exc:
+                raise ImportError(
+                    "baostock is not installed. Install it with: `pip install baostock`"
+                ) from exc
+
+            pending_codes = {
+                symbol: bs_code for bs_code, symbol in normalized if symbol in pending
+            }
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                login = bs.login()
+            if getattr(login, "error_code", "1") != "0":
+                raise RuntimeError(
+                    "baostock login failed: "
+                    f"{getattr(login, 'error_msg', 'unknown error')}"
+                )
+
+            try:
+                for symbol, cached in pending.items():
+                    bs_code = pending_codes[symbol]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rs = bs.query_history_k_data_plus(
+                            bs_code,
+                            "date,open,high,low,close,volume",
+                            start_date=start.isoformat(),
+                            end_date=end.isoformat(),
+                            frequency=frequency,
+                            adjustflag=adjust_flag,
+                        )
+                    if getattr(rs, "error_code", "1") != "0":
+                        raise RuntimeError(
+                            f"baostock query failed for {bs_code}: "
+                            f"{getattr(rs, 'error_msg', 'unknown error')}"
+                        )
+
+                    rows: list[list[str]] = []
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        while rs.next():
+                            rows.append(rs.get_row_data())
+
+                    fresh = cls._baostock_rows_to_frame(
+                        rows,
+                        f"{bs_code} ({start.isoformat()} to {end.isoformat()})",
+                    )
+                    if cached is not None:
+                        fresh = pd.concat([cached, fresh])
+                        fresh = fresh[~fresh.index.duplicated(keep="last")].sort_index()
+                    if cache_root is not None:
+                        fresh.to_csv(cache_file(symbol), index=True, index_label="Date")
+                        recorded_start, recorded_end = start, end
+                        prior = read_meta(symbol)
+                        if cached is not None and isinstance(
+                            prior.get("requested_start"), str
+                        ):
+                            try:
+                                recorded_start = min(
+                                    recorded_start,
+                                    date.fromisoformat(prior["requested_start"]),
+                                )
+                            except ValueError:
+                                pass
+                        if cached is not None and isinstance(
+                            prior.get("requested_end"), str
+                        ):
+                            try:
+                                recorded_end = max(
+                                    recorded_end,
+                                    date.fromisoformat(prior["requested_end"]),
+                                )
+                            except ValueError:
+                                pass
+                        write_meta(symbol, recorded_start, recorded_end)
+
+                    window = fresh.loc[pd.Timestamp(start) : pd.Timestamp(end)]
+                    if window.empty:
+                        raise ValueError(
+                            f"No baostock data for {bs_code} in "
+                            f"{start.isoformat()} to {end.isoformat()}."
+                        )
+                    selected_frames[symbol] = window
+            finally:
+                with contextlib.suppress(Exception):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        bs.logout()
+
+        frames = []
+        for _, symbol in normalized:
+            frame = selected_frames[symbol].copy()
+            frame.columns = pd.MultiIndex.from_tuples(
+                [(col, symbol) for col in frame.columns]
+            )
+            frames.append(frame)
+
+        combined = pd.concat(frames, axis=1, join="inner").sort_index()
+        combined.index.name = "Date"
+        if combined.empty:
+            raise ValueError(
+                "No overlapping trading dates across the requested tickers."
+            )
+
+        return cls(combined)
 
     @classmethod
     def from_dataframe(cls, df: pd.DataFrame) -> "StockData":

@@ -88,6 +88,35 @@ And thats it, you just ran your first backtest 🚀
 
 ---
 
+## 🇨🇳 A-share Data (baostock)
+
+If Yahoo Finance is rate-limiting you, or you are trading mainland China stocks, `StockData.from_baostock(...)` is a free, token-less alternative for Shanghai/Shenzhen/Beijing tickers:
+
+```bash
+pip install baostock
+```
+
+```python
+# Accepts '002384', '002384.SZ' or 'sz.002384'; columns become ('Close', '002384.SZ')
+data = StockData.from_baostock("002384", "2024-01-01", "2024-12-31")
+
+# Or load the last 365 calendar days (forward-adjusted by default)
+data = StockData.from_baostock(["600519", "002384"], days_before=365)
+
+# Optional: cache per-ticker CSV + metadata in a folder and serve repeats offline
+from pathlib import Path
+data = StockData.from_baostock(
+    "002384", "2024-01-01", "2024-12-31", cache_dir=Path(__file__).resolve().parent
+)
+
+bt = Backtester("002384.SZ", data, sma_crossover)
+bt.run_backtest_fixed()
+```
+
+Options: `frequency` (`'d'`, `'w'`, `'m'`), `adjust` (`'qfq'`, `'hfq'`, `'none'`), `days_before`, and `cache_dir`. The returned symbol (`600519.SH`, `002384.SZ`, `830799.BJ`) is what you pass to `Backtester`.
+
+---
+
 ## 🤝 Contributions
 
 Ideas, strategies, or improvements? We welcome all contributions! Check out [CONTRIBUTING.md](CONTRIBUTING.md) for a more detailed information about contributing
